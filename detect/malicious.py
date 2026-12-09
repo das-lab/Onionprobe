@@ -1,3 +1,6 @@
+from abgan_networks import Critic, Generator
+from pathlib import Path
+from evaluation_data import load_labeled_splits
 import os
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -15,52 +18,21 @@ import pickle
 from scipy.stats import wasserstein_distance
 
 class MaliciousDataset(Dataset):
-    def __init__(self, data_dir, cache_dir="", force_reload=False):
-        self.cache_path = os.path.join(cache_dir, "malicious_wgan.npz")
-        self.scaler_path = os.path.join(cache_dir, "malicious_scalers.pkl")
-        os.makedirs(cache_dir, exist_ok=True)
-
-        if not force_reload and os.path.exists(self.cache_path) and os.path.exists(self.scaler_path):
-            print("Loading cached dataset...")
-            data = np.load(self.cache_path)
-            self.set_features = data['set']
-            self.time_features = data['time']
-            self.bw_features = data['bandwidth']
-            with open(self.scaler_path, "rb") as f:
-                self.scalers = pickle.load(f)
-        else:
-            print("Processing raw JSON files...")
-            self.set_features, self.time_features, self.bw_features = self._load_data(data_dir)
+    def __init__(self, samples, scalers=None):
+        self.set_features = np.stack([item["set_feature"] for item in samples])
+        self.time_features = np.stack([item["time_feature"] for item in samples])
+        self.bw_features = np.stack([item["bandwidth_feature"] for item in samples])
+        if scalers is None:
             self._fit_and_transform()
-            print("Saving cache...")
-            np.savez_compressed(self.cache_path,
-                                set=self.set_features,
-                                time=self.time_features,
-                                bandwidth=self.bw_features)
-            with open(self.scaler_path, "wb") as f:
-                pickle.dump(self.scalers, f)
-
-        print(f"Loaded {len(self.set_features)} malicious samples.")
-
-    def _load_data(self, data_dir):
-        files = glob.glob(os.path.join(data_dir, "*.json"))
-        set_list, time_list, bw_list = [], [], []
-        for f in tqdm(files, desc="Reading JSONs"):
-            try:
-                with open(f, 'r', encoding='utf-8') as file:
-                    content = json.load(file)
-                for item in content:
-
-                    if item.get('label') == 1:
-                        set_list.append(item['set_feature'])
-                        time_list.append(item['time_feature'])
-                        bw_list.append(item['bandwidth_feature'])
-            except Exception as e:
-                print(f"Error reading {f}: {e}")
-
-        return np.array(set_list, dtype=np.float32), \
-               np.array(time_list, dtype=np.float32), \
-               np.array(bw_list, dtype=np.float32)
+        else:
+            self.scalers = scalers
+            for name, attribute in (("set", "set_features"), ("time", "time_features"), ("bw", "bw_features")):
+                values = getattr(self, attribute)
+                reference = scalers[name]
+                scale = reference["max"] - reference["min"]
+                scale = np.where(scale == 0, 1.0, scale)
+                scaled = (values.reshape(len(values), -1) - reference["min"]) / scale
+                setattr(self, attribute, np.clip(2 * scaled - 1, -1, 1).reshape(values.shape))
 
     def _scale(self, data, feature_range=(-1, 1)):
         min_val = data.min(axis=0, keepdims=True)
@@ -102,119 +74,6 @@ class MaliciousDataset(Dataset):
             'bandwidth_feature': torch.tensor(self.bw_features[idx])
         }
 
-class Generator(nn.Module):
-
-    def __init__(self, latent_dim=128):
-        super(Generator, self).__init__()
-        self.latent_dim = latent_dim
-
-        self.set_head = nn.Sequential(
-            nn.Linear(latent_dim, 128),
-            nn.ReLU(),
-            nn.Linear(128, 64),
-            nn.ReLU(),
-            nn.Linear(64, 15),
-            nn.Tanh()
-        )
-
-        self.time_head = nn.Sequential(
-            nn.Linear(latent_dim, 256),
-            nn.ReLU(),
-            nn.Linear(256, 128),
-            nn.ReLU(),
-            nn.Linear(128, 3*6),
-            nn.Unflatten(1, (3, 6)),
-            nn.Tanh()
-        )
-
-        self.bandwidth_head = nn.Sequential(
-            nn.Linear(latent_dim, 512),
-            nn.ReLU(),
-            nn.Linear(512, 1024),
-            nn.ReLU(),
-            nn.Linear(1024, 2048),
-            nn.ReLU(),
-            nn.Linear(2048, 720*18),
-            nn.Unflatten(1, (720, 18)),
-            nn.Tanh()
-        )
-
-    def forward(self, z):
-        set_feat = self.set_head(z)
-        time_feat = self.time_head(z)
-        bandwidth_feat = self.bandwidth_head(z)
-        return {
-            'set_feature': set_feat,
-            'time_feature': time_feat,
-            'bandwidth_feature': bandwidth_feat
-        }
-
-class Critic(nn.Module):
-
-    def __init__(self):
-        super(Critic, self).__init__()
-
-        self.set_encoder = nn.Sequential(
-            nn.Linear(15, 128),
-            nn.LayerNorm(128),
-            nn.LeakyReLU(0.2),
-            nn.Linear(128, 128),
-            nn.LayerNorm(128),
-            nn.LeakyReLU(0.2),
-            nn.Linear(128, 64),
-            nn.LeakyReLU(0.2)
-        )
-
-        self.time_encoder = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(18, 128),
-            nn.LayerNorm(128),
-            nn.LeakyReLU(0.2),
-            nn.Linear(128, 64),
-            nn.LeakyReLU(0.2)
-        )
-
-        self.bandwidth_encoder = nn.Sequential(
-            nn.Conv1d(18, 64, kernel_size=7, stride=2, padding=3),
-            nn.LeakyReLU(0.2),
-            nn.Conv1d(64, 128, kernel_size=5, stride=2, padding=2),
-            nn.LeakyReLU(0.2),
-            nn.Conv1d(128, 256, kernel_size=3, stride=2, padding=1),
-            nn.LeakyReLU(0.2),
-            nn.AdaptiveAvgPool1d(1),
-            nn.Flatten(),
-            nn.Linear(256, 256),
-            nn.LayerNorm(256),
-            nn.LeakyReLU(0.2)
-        )
-
-
-        self.phi_layer = nn.Sequential(
-            nn.Linear(64 + 64 + 256, 256),
-            nn.LayerNorm(256),
-            nn.LeakyReLU(0.2),
-            nn.Linear(256, 128),
-            nn.LayerNorm(128),
-            nn.LeakyReLU(0.2)
-        )
-
-
-        self.output_layer = nn.Linear(128, 1)
-
-    def forward(self, features, return_features=False):
-        s = self.set_encoder(features['set_feature'])
-        t = self.time_encoder(features['time_feature'])
-        b = features['bandwidth_feature'].transpose(1, 2)
-        b = self.bandwidth_encoder(b)
-
-        merged = torch.cat([s, t, b], dim=1)
-        phi = self.phi_layer(merged)
-        out = self.output_layer(phi)
-
-        if return_features:
-            return out, phi
-        return out
-
 def compute_gradient_penalty(critic, real_samples, fake_samples, device):
     batch_size = real_samples['set_feature'].size(0)
     alpha = torch.rand(batch_size, 1).to(device)
@@ -245,7 +104,7 @@ def compute_diversity_loss(phi_real, phi_fake):
 
     mean_real = torch.mean(phi_real, dim=0)
     mean_fake = torch.mean(phi_fake, dim=0)
-    return F.mse_loss(mean_fake, mean_real)
+    return (mean_fake - mean_real).square().sum()
 
 def compute_coverage_loss(fake_samples, real_samples):
 
@@ -295,27 +154,34 @@ def calculate_metrics(real_data, fake_data, num_samples=1000):
 
     return np.mean(w_dists)
 
-def train_malicious_generator():
-    data_dir = ""
+def train_malicious_generator(data_dir, output_dir, split_manifest=None, epochs=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
 
     latent_dim = 128
-    batch_size = 128
-    n_epochs = 1000
+    batch_size = 32
+    n_epochs = 1500 if epochs is None else epochs
     n_critic = 5
     lambda_gp = 10
-    lambda_div = 1.0
-    lambda_cov = 2.0
+    lambda_div = 0.5
+    lambda_cov = 0.5
     lr = 1e-4
     b1 = 0.0
     b2 = 0.9
 
 
-    dataset = MaliciousDataset(data_dir, force_reload=False)
+    if n_epochs < 1:
+        raise ValueError("Epochs must be positive")
+    partitions = load_labeled_splits(data_dir, split_manifest)
+    dataset = MaliciousDataset([item for item in partitions["train"] if item["label"] == 1])
+    validation = MaliciousDataset(
+        [item for item in partitions["validation"] if item["label"] == 1], dataset.scalers
+    )
+    del partitions
+    n_eval = min(1000, len(validation))
 
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True)
+    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=0)
 
 
     generator = Generator(latent_dim=latent_dim).to(device)
@@ -327,7 +193,8 @@ def train_malicious_generator():
 
 
     history = {'D_loss': [], 'G_loss': [], 'Div_loss': [], 'Cov_loss': [], 'W_dist': []}
-    os.makedirs("", exist_ok=True)
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
     best_w_dist = float('inf')
 
     for epoch in range(n_epochs):
@@ -392,23 +259,22 @@ def train_malicious_generator():
               f"[Div: {loss_div.item():.4f}] "
               f"[Cov: {loss_cov.item():.4f}]")
 
-        if (epoch + 1) % 5 == 0:
+        if (epoch + 1) % 5 == 0 or epoch + 1 == n_epochs:
             generator.eval()
             with torch.no_grad():
-                z_val = torch.randn(1000, latent_dim).to(device)
+                z_val = torch.randn(n_eval, latent_dim).to(device)
                 gen_val = generator(z_val)
 
                 gen_set = gen_val['set_feature'].cpu().numpy()
-                gen_time = gen_val['time_feature'].cpu().numpy().reshape(1000, -1)
-                gen_bw = gen_val['bandwidth_feature'].cpu().numpy().reshape(1000, -1)
+                gen_time = gen_val['time_feature'].cpu().numpy().reshape(n_eval, -1)
+                gen_bw = gen_val['bandwidth_feature'].cpu().numpy().reshape(n_eval, -1)
 
 
-                n_eval = min(1000, len(dataset))
-                idx = np.random.choice(len(dataset), n_eval, replace=False)
+                idx = np.random.choice(len(validation), n_eval, replace=False)
 
-                real_set = dataset.set_features[idx]
-                real_time = dataset.time_features[idx].reshape(n_eval, -1)
-                real_bw = dataset.bw_features[idx].reshape(n_eval, -1)
+                real_set = validation.set_features[idx]
+                real_time = validation.time_features[idx].reshape(n_eval, -1)
+                real_bw = validation.bw_features[idx].reshape(n_eval, -1)
 
                 w_dist_set = calculate_metrics(real_set, gen_set, num_samples=n_eval)
                 w_dist_time = calculate_metrics(real_time, gen_time, num_samples=n_eval)
@@ -424,17 +290,25 @@ def train_malicious_generator():
 
 
                 recent_cov = np.mean(history['Cov_loss'][-5:])
-                if w_dist_avg < best_w_dist and recent_cov < 10.0:
+                if w_dist_avg < best_w_dist:
                     best_w_dist = w_dist_avg
-                    torch.save(generator.state_dict(), "")
-                    torch.save(critic.state_dict(), "")
+                    torch.save(generator.state_dict(), output / "malicious_generator.pt")
+                    torch.save(critic.state_dict(), output / "malicious_critic.pt")
                     print(f"    [*] New best malicious model saved with W-Dist: {best_w_dist:.4f} (Recent Cov: {recent_cov:.4f})")
             generator.train()
 
 
             if (epoch + 1) % 50 == 0:
-                torch.save(generator.state_dict(), "")
+                torch.save(generator.state_dict(), output / f"malicious_generator_epoch_{epoch+1}.pt")
 
 
 if __name__ == "__main__":
-    train_malicious_generator()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Pretrain the malicious OnionProbe generator")
+    parser.add_argument("--data_dir", required=True)
+    parser.add_argument("--split_manifest", help="CSV with ip_port and split columns")
+    parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--epochs", type=int)
+    args = parser.parse_args()
+    train_malicious_generator(args.data_dir, args.output_dir, args.split_manifest, args.epochs)

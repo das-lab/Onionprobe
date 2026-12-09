@@ -1,3 +1,4 @@
+from detector import DETECTION_THRESHOLD, FinalDiscriminator, PositionWiseFeatureProcessor
 import os
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -9,297 +10,6 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 from datetime import datetime
-
-
-class PositionWiseFeatureProcessor:
-    def __init__(self):
-        self.norm_params = {
-            'set_feature': None,
-            'time_feature': None,
-            'bandwidth_feature': None
-        }
-        self.bandwidth_subgroups = [
-            (0, 1, 2), (3, 4, 5), (6, 7, 8),
-            (9, 10, 11), (12, 13, 14), (15, 16, 17)
-        ]
-
-    def fit(self, features, feature_type):
-        if feature_type == 'set_feature':
-            n_samples, n_dims = features.shape
-            self.norm_params[feature_type] = []
-            for i in range(n_dims):
-                data = features[:, i]
-                p1 = np.percentile(data, 1)
-                p99 = np.percentile(data, 99)
-                filtered_data = data[(data >= p1) & (data <= p99)]
-                min_val = np.min(filtered_data)
-                max_val = np.max(filtered_data)
-                if min_val == max_val:
-                    max_val = min_val + 1e-8
-                self.norm_params[feature_type].append((min_val, max_val))
-
-        elif feature_type == 'time_feature':
-            n_samples, n_rows, n_cols = features.shape
-            flattened = features.reshape(n_samples, -1)
-            self.norm_params[feature_type] = []
-            for i in range(flattened.shape[1]):
-                data = flattened[:, i]
-                valid_mask = (data != -2.0)
-                valid_data = data[valid_mask]
-                if len(valid_data) == 0:
-                    self.norm_params[feature_type].append((-1.0, 1.0))
-                    continue
-                p1 = np.percentile(valid_data, 1)
-                p99 = np.percentile(valid_data, 99)
-                filtered_data = valid_data[(valid_data >= p1) & (valid_data <= p99)]
-                min_val = np.min(filtered_data)
-                max_val = np.max(filtered_data)
-                if min_val == max_val:
-                    max_val = min_val + 1e-8
-                self.norm_params[feature_type].append((min_val, max_val))
-
-        elif feature_type == 'bandwidth_feature':
-            n_samples, n_time_steps, n_dims = features.shape
-            flattened = features.reshape(-1, n_dims)
-            group_mask = np.ones((flattened.shape[0], 6), dtype=bool)
-            for subgroup_idx, (i, j, k) in enumerate(self.bandwidth_subgroups):
-                subgroup_zero = (flattened[:, i] == 0) & (flattened[:, j] == 0) & (flattened[:, k] == 0)
-                group_mask[:, subgroup_idx] = ~subgroup_zero
-            self.norm_params[feature_type] = []
-            for pos in range(n_dims):
-                subgroup_idx = next(sg_idx for sg_idx, sg in enumerate(self.bandwidth_subgroups) if pos in sg)
-                valid_mask = group_mask[:, subgroup_idx]
-                valid_data = flattened[valid_mask, pos]
-                if len(valid_data) == 0:
-                    self.norm_params[feature_type].append((-1.0, 1.0))
-                    continue
-                p1 = np.percentile(valid_data, 1)
-                p99 = np.percentile(valid_data, 99)
-                filtered_data = valid_data[(valid_data >= p1) & (valid_data <= p99)]
-                min_val = np.min(filtered_data)
-                max_val = np.max(filtered_data)
-                if min_val == max_val:
-                    max_val = min_val + 1e-8
-                self.norm_params[feature_type].append((min_val, max_val))
-
-    def transform(self, features, feature_type):
-        if feature_type == 'set_feature':
-            n_samples, n_dims = features.shape
-            transformed = np.zeros_like(features, dtype=np.float32)
-            for i in range(n_dims):
-                min_val, max_val = self.norm_params[feature_type][i]
-                transformed[:, i] = -1 + 2 * (features[:, i] - min_val) / (max_val - min_val)
-                transformed[:, i] = np.clip(transformed[:, i], -0.999999, 0.999999)
-            return transformed
-        elif feature_type == 'time_feature':
-            n_samples, n_rows, n_cols = features.shape
-            flattened = features.reshape(n_samples, -1)
-            transformed_flat = np.zeros_like(flattened, dtype=np.float32)
-            for i in range(flattened.shape[1]):
-                min_val, max_val = self.norm_params[feature_type][i]
-                data = flattened[:, i]
-                transformed_flat[:, i] = np.where(data == -2.0, -1.0, data)
-                mask = data != -2.0
-                if np.any(mask):
-                    normalized = -1 + 2 * (data[mask] - min_val) / (max_val - min_val)
-                    normalized = np.clip(normalized, -0.999999, 0.999999)
-                    transformed_flat[mask, i] = normalized
-            return transformed_flat.reshape(n_samples, n_rows, n_cols)
-        elif feature_type == 'bandwidth_feature':
-            n_samples, n_time_steps, n_dims = features.shape
-            transformed = np.zeros_like(features, dtype=np.float32)
-            flattened = features.reshape(-1, n_dims)
-            group_mask = np.ones((flattened.shape[0], 6), dtype=bool)
-            for subgroup_idx, (i, j, k) in enumerate(self.bandwidth_subgroups):
-                subgroup_zero = (flattened[:, i] == 0) & (flattened[:, j] == 0) & (flattened[:, k] == 0)
-                group_mask[:, subgroup_idx] = ~subgroup_zero
-            for pos in range(n_dims):
-                subgroup_idx = next(sg_idx for sg_idx, sg in enumerate(self.bandwidth_subgroups) if pos in sg)
-                valid_mask = group_mask[:, subgroup_idx].reshape(-1)
-                data = flattened[:, pos]
-                transformed_data = np.full_like(data, -1.0, dtype=np.float32)
-                if np.any(valid_mask):
-                    min_val, max_val = self.norm_params[feature_type][pos]
-                    valid_data = data[valid_mask]
-                    normalized = -1 + 2 * (valid_data - min_val) / (max_val - min_val)
-                    normalized = np.clip(normalized, -0.999999, 0.999999)
-                    transformed_data[valid_mask] = normalized
-                transformed.reshape(-1, n_dims)[:, pos] = transformed_data
-            return transformed
-
-class SEBlock1D(nn.Module):
-
-    def __init__(self, channel, reduction=16):
-        super(SEBlock1D, self).__init__()
-        self.avg_pool = nn.AdaptiveAvgPool1d(1)
-        self.fc = nn.Sequential(
-            nn.Linear(channel, channel // reduction, bias=False),
-            nn.ReLU(inplace=True),
-            nn.Linear(channel // reduction, channel, bias=False),
-            nn.Sigmoid()
-        )
-
-    def forward(self, x):
-        b, c, _ = x.size()
-        y = self.avg_pool(x).view(b, c)
-        y = self.fc(y).view(b, c, 1)
-        return x * y.expand_as(x)
-
-class ResBlock1D(nn.Module):
-
-    def __init__(self, in_channels, out_channels, stride=1):
-        super(ResBlock1D, self).__init__()
-        self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
-        self.bn1 = nn.BatchNorm1d(out_channels)
-        self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn2 = nn.BatchNorm1d(out_channels)
-        self.se = SEBlock1D(out_channels)
-
-        self.shortcut = nn.Sequential()
-        if stride != 1 or in_channels != out_channels:
-            self.shortcut = nn.Sequential(
-                nn.Conv1d(in_channels, out_channels, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm1d(out_channels)
-            )
-
-    def forward(self, x):
-        out = nn.functional.relu(self.bn1(self.conv1(x)))
-        out = self.bn2(self.conv2(out))
-        out = self.se(out)
-        out += self.shortcut(x)
-        out = nn.functional.relu(out)
-        return out
-
-class PositionalEncoding(nn.Module):
-    def __init__(self, d_model, max_len=5000):
-        super(PositionalEncoding, self).__init__()
-        pe = torch.zeros(max_len, d_model)
-        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-        pe = pe.unsqueeze(0).transpose(0, 1)
-        self.register_buffer('pe', pe)
-
-    def forward(self, x):
-        return x + self.pe[:x.size(0), :]
-
-class FinalDiscriminator(nn.Module):
-    def __init__(self):
-        super(FinalDiscriminator, self).__init__()
-
-
-        self.set_encoder = nn.Sequential(
-            nn.Linear(15, 128),
-            nn.BatchNorm1d(128),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.1),
-            nn.Linear(128, 128),
-            nn.BatchNorm1d(128),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.1),
-            nn.Linear(128, 128),
-            nn.BatchNorm1d(128),
-            nn.LeakyReLU(0.2),
-            nn.Linear(128, 64),
-            nn.LeakyReLU(0.2)
-        )
-
-
-        self.time_input_proj = nn.Linear(6, 64)
-        self.time_pos_encoder = PositionalEncoding(d_model=64, max_len=10)
-        encoder_layer = nn.TransformerEncoderLayer(d_model=64, nhead=4, dim_feedforward=128, dropout=0.1, batch_first=True)
-        self.time_transformer = nn.TransformerEncoder(encoder_layer, num_layers=2)
-        self.time_output_proj = nn.Linear(64 * 3, 64)
-
-
-        self.bandwidth_encoder = nn.Sequential(
-            nn.Conv1d(18, 64, kernel_size=7, stride=2, padding=3, bias=False),
-            nn.BatchNorm1d(64),
-            nn.ReLU(inplace=True),
-            nn.MaxPool1d(kernel_size=3, stride=2, padding=1),
-
-            ResBlock1D(64, 64, stride=1),
-            ResBlock1D(64, 64, stride=1),
-            ResBlock1D(64, 128, stride=2),
-            ResBlock1D(128, 128, stride=1),
-            ResBlock1D(128, 256, stride=2),
-            ResBlock1D(256, 256, stride=1),
-
-            nn.AdaptiveAvgPool1d(1),
-            nn.Flatten(),
-            nn.Linear(256, 256),
-            nn.LeakyReLU(0.2)
-        )
-
-
-        concat_dim = 64 + 64 + 256
-
-        self.feature_interaction = nn.Sequential(
-            nn.Linear(concat_dim, 512),
-            nn.BatchNorm1d(512),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.3),
-            nn.Linear(512, 256),
-            nn.BatchNorm1d(256),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.2),
-            nn.Linear(256, 128),
-            nn.LeakyReLU(0.2)
-        )
-
-        self.classification_heads = nn.ModuleList([
-            nn.Sequential(
-                nn.Linear(128, 64),
-                nn.LeakyReLU(0.2),
-                nn.Dropout(0.2),
-                nn.Linear(64, 1),
-                nn.Sigmoid()
-            ),
-            nn.Sequential(
-                nn.Linear(128, 64),
-                nn.LeakyReLU(0.2),
-                nn.Dropout(0.2),
-                nn.Linear(64, 1),
-                nn.Sigmoid()
-            ),
-            nn.Sequential(
-                nn.Linear(128, 64),
-                nn.LeakyReLU(0.2),
-                nn.Dropout(0.2),
-                nn.Linear(64, 1),
-                nn.Sigmoid()
-            ),
-        ])
-
-    def forward(self, features):
-
-        set_feat = self.set_encoder(features['set_feature'])
-
-
-        time_x = features['time_feature']
-        time_x = self.time_input_proj(time_x)
-
-
-        time_x_t = time_x.transpose(0, 1)
-        time_x_pe = self.time_pos_encoder(time_x_t)
-        time_x_pe = time_x_pe.transpose(0, 1)
-
-        time_feat = self.time_transformer(time_x_pe)
-        time_feat = time_feat.reshape(time_feat.size(0), -1)
-        time_feat = self.time_output_proj(time_feat)
-
-
-        bandwidth_x = features['bandwidth_feature']
-        bandwidth_x = bandwidth_x.transpose(1, 2)
-        bandwidth_feat = self.bandwidth_encoder(bandwidth_x)
-
-
-        combined = torch.cat([set_feat, time_feat, bandwidth_feat], dim=1)
-        features_encoded = self.feature_interaction(combined)
-
-        outputs = [head(features_encoded) for head in self.classification_heads]
-        return torch.mean(torch.cat(outputs, dim=1), dim=1)
 
 
 def load_feature_data(feature_dir, known_mal_relays=None):
@@ -393,8 +103,8 @@ def detect_suspicious_relays(
     cache_path,
     feature_dir,
     output_file,
-    threshold=0.4,
-    mal_relay_path=os.path.join(BASE_DIR, "malicious_node/2025/mal.txt"),
+    threshold=DETECTION_THRESHOLD,
+    mal_relay_path=None,
     all_score_file=None
 ):
 
@@ -429,7 +139,7 @@ def detect_suspicious_relays(
 
 
     print(f"\n📥 Loading known malicious relays from {mal_relay_path}")
-    if not os.path.exists(mal_relay_path):
+    if not mal_relay_path or not os.path.exists(mal_relay_path):
         print(f"⚠️  Known malicious relay file not found: {mal_relay_path}")
         known_mal_relays = []
         mal_relay_invalid_dim = []
@@ -495,7 +205,7 @@ def detect_suspicious_relays(
                     all_results[ip_port] = prob_rounded
 
 
-                if prob > threshold:
+                if prob >= threshold:
                     if ip_port in suspicious_relays:
                         if prob_rounded > suspicious_relays[ip_port]:
                             suspicious_relays[ip_port] = prob_rounded
@@ -504,7 +214,7 @@ def detect_suspicious_relays(
 
 
                 if ip_port in known_mal_relays:
-                    is_detected = prob > threshold
+                    is_detected = prob >= threshold
                     mal_prob_records.append({
                         'ip_port': ip_port,
                         'probability': prob_rounded,
@@ -588,23 +298,20 @@ def detect_suspicious_relays(
     print(f"\n🎉 Detection completed!")
 
 if __name__ == "__main__":
+    import argparse
 
-
-    DISCRIMINATOR_PATH = ""
-    CACHE_PATH = ""
-    FEATURE_DIR = ""
-    OUTPUT_FILE = ""
-    ALL_SCORE_FILE = ""
-    MAL_RELAY_PATH = ""
-    DETECTION_THRESHOLD = 0.1
-
-
+    parser = argparse.ArgumentParser(description="Apply a trained OnionProbe detector")
+    parser.add_argument("--detector", required=True)
+    parser.add_argument("--preprocessing", required=True)
+    parser.add_argument("--feature_dir", required=True)
+    parser.add_argument("--output_file", required=True)
+    parser.add_argument("--all_score_file")
+    parser.add_argument("--mal_relay_path")
+    parser.add_argument("--threshold", type=float, default=DETECTION_THRESHOLD)
+    args = parser.parse_args()
     detect_suspicious_relays(
-        discriminator_path=DISCRIMINATOR_PATH,
-        cache_path=CACHE_PATH,
-        feature_dir=FEATURE_DIR,
-        output_file=OUTPUT_FILE,
-        threshold=DETECTION_THRESHOLD,
-        mal_relay_path=MAL_RELAY_PATH,
-        all_score_file=ALL_SCORE_FILE
+        discriminator_path=args.detector, cache_path=args.preprocessing,
+        feature_dir=args.feature_dir, output_file=args.output_file,
+        threshold=args.threshold, mal_relay_path=args.mal_relay_path,
+        all_score_file=args.all_score_file
     )

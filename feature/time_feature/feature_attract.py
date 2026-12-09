@@ -6,14 +6,11 @@ import os
 import json
 import pandas as pd
 from tqdm import tqdm
-from collections import defaultdict, deque
+from collections import defaultdict
 from joblib import Parallel, delayed
-import numba
+from sklearn.cluster import OPTICS
 from functools import partial
 import argparse
-
-
-numba.set_num_threads(numba.config.NUMBA_NUM_THREADS)
 
 
 def parse_line_time_seq(line):
@@ -160,145 +157,28 @@ def load_precomputed_data(group_info_path, distance_path, n_jobs=-1):
     }
 
 
-@numba.njit(fastmath=True)
-def compute_core_distance(distances, min_samples):
+def cluster_unique_sequences(data, eps=0.5, min_samples=5, xi=0.1, n_jobs=-1):
+    n_unique = data["n_groups"]
+    distance_matrix = data["distance_matrix"][:n_unique, :n_unique]
 
-    if len(distances) < min_samples:
-        return np.inf
-    sorted_dists = np.sort(distances)
-    return sorted_dists[min_samples - 1]
-
-
-def parallel_core_distance(distance_matrix, min_samples, n_jobs=-1):
-
-    n_samples = distance_matrix.shape[0]
-    print(f"\nStep 1/3: Calculating core distances (total {n_samples} groups)")
-
-    core_distances = Parallel(n_jobs=n_jobs, verbose=5)(
-        delayed(compute_core_distance)(distance_matrix[i], min_samples)
-        for i in range(n_samples)
-    )
-    return np.array(core_distances)
-
-
-def optics_ordered_queue(distance_matrix, core_distances, min_samples, eps):
-
-    n_samples = distance_matrix.shape[0]
-    reachability = np.full(n_samples, np.inf)
-    processed = np.full(n_samples, False)
-    order = []
-
-    print(f"\nStep 2/3: Processing ordered queue (total {n_samples} groups)")
-    pbar = tqdm(total=n_samples, desc="Processing groups", unit="group")
-
-    for i in range(n_samples):
-        if processed[i]:
-            continue
-
-        queue = deque()
-        queue.append(i)
-        processed[i] = True
-        order.append(i)
-        pbar.update(1)
-
-        while queue:
-            p = queue.popleft()
-            if core_distances[p] > eps:
-                continue
-
-            neighbors = np.where((distance_matrix[p] <= eps) & (~processed))[0]
-            if len(neighbors) == 0:
-                continue
-
-            for q in neighbors:
-                new_reach = max(core_distances[p], distance_matrix[p, q])
-                if reachability[q] == np.inf:
-                    reachability[q] = new_reach
-                    queue.append(q)
-                    processed[q] = True
-                    order.append(q)
-                    pbar.update(1)
-                elif new_reach < reachability[q]:
-                    reachability[q] = new_reach
-
-    pbar.close()
-    return reachability, np.array(order)
-
-
-def extract_clusters(reachability, order, xi=0.5):
-
-    n_samples = len(reachability)
-    print(f"\nStep 3/3: Extracting clusters (xi={xi})")
-
-    labels = np.full(n_samples, -1)
-    cluster_id = 0
-    current_cluster = []
-
-    reachability_clean = reachability.copy()
-    finite_reach = reachability_clean[np.isfinite(reachability_clean)]
-    max_finite = np.max(finite_reach) if len(finite_reach) > 0 else 1.0
-    reachability_clean[np.isinf(reachability_clean)] = max_finite + 1.0
-    reachability_diff = np.diff(reachability_clean[order])
-
-    pbar = tqdm(total=n_samples, desc="Identifying clusters", unit="group")
-    for i in range(n_samples):
-        idx = order[i]
-        current_reach = reachability_clean[idx]
-
-        if i == 0:
-            current_cluster.append(idx)
-            pbar.update(1)
-            continue
-
-        rel_diff = abs(reachability_diff[i-1]) / current_reach if current_reach > 1e-10 else 0.0
-
-        if rel_diff > xi and len(current_cluster) > 0:
-            if len(current_cluster) >= 1:
-                labels[np.array(current_cluster)] = cluster_id
-                cluster_id += 1
-            current_cluster = [idx]
-        else:
-            current_cluster.append(idx)
-
-        pbar.update(1)
-
-    if len(current_cluster) > 0:
-        labels[np.array(current_cluster)] = cluster_id
-
-    pbar.close()
-    noise_ratio = (np.sum(labels==-1)/n_samples)*100
-    print(f"Extracted {cluster_id} clusters (noise ratio: {noise_ratio:.2f}%)")
-    return labels
-
-
-def cluster_unique_sequences(data, eps, min_samples=3, xi=0.5, n_jobs=-1):
-
-    n_unique = data['n_groups']
-    distance_matrix = data['distance_matrix'][:n_unique, :n_unique]
-
-    print("===== Starting OPTICS Clustering (from CSV distance) =====")
-    print(f"Params: eps={eps}, min_samples={min_samples}, xi={xi}, n_jobs={n_jobs}")
-    print(f"Total unique groups: {n_unique:,}")
-
-
-    core_distances = parallel_core_distance(distance_matrix, min_samples, n_jobs)
-    is_core = core_distances <= eps
-    core_count = np.sum(is_core)
-    print(f"Core groups identified: {core_count:,} ({core_count/n_unique*100:.2f}%)\n")
-
-    if core_count == 0:
-        print("Warning: No core groups found! All groups marked as noise.")
+    if n_unique < min_samples:
         return {
-            'labels': np.full(n_unique, -1),
-            'cluster_stats': {},
-            'is_core': is_core,
-            'reachability': np.full(n_unique, np.inf),
-            'order': np.array([])
+            "labels": np.full(n_unique, -1),
+            "cluster_stats": {},
+            "is_core": np.zeros(n_unique, dtype=bool),
+            "reachability": np.full(n_unique, np.inf),
+            "order": np.arange(n_unique),
         }
 
-
-    reachability, order = optics_ordered_queue(distance_matrix, core_distances, min_samples, eps)
-    labels = extract_clusters(reachability, order, xi)
+    model = OPTICS(
+        min_samples=min_samples, max_eps=eps, metric="precomputed",
+        cluster_method="xi", xi=xi, n_jobs=n_jobs,
+    ).fit(distance_matrix)
+    core_distances = model.core_distances_
+    is_core = np.isfinite(core_distances)
+    labels = model.labels_
+    reachability = model.reachability_
+    order = model.ordering_
 
 
     cluster_stats = defaultdict(lambda: {
@@ -359,30 +239,24 @@ def compute_cluster_features(data, clustering_result):
             continue
 
 
-        features[cluster_group_indices, 0] = cluster_stats[cluster_id]['sample_count']
+        sizes = group_sizes[cluster_group_indices]
+        sample_count = sizes.sum()
+        subset = distance_matrix[np.ix_(cluster_group_indices, cluster_group_indices)]
+        pair_count = sample_count * (sample_count - 1)
+        mean = (sizes @ subset @ sizes) / pair_count
+        second_moment = (sizes @ np.square(subset) @ sizes) / pair_count
+        features[cluster_group_indices, 0] = sample_count
+        features[cluster_group_indices, 1] = subset.max()
+        features[cluster_group_indices, 2] = max(0.0, second_moment - mean ** 2)
+        features[cluster_group_indices, 5] = 1.0
 
-
-        if len(cluster_group_indices) > 1:
-            sub_dist_matrix = distance_matrix[np.ix_(cluster_group_indices, cluster_group_indices)]
-            features[cluster_group_indices, 1] = np.max(sub_dist_matrix)
-        else:
-            features[cluster_group_indices, 1] = 0.0
-
-
-        if len(cluster_group_indices) > 1:
-            triu_mask = np.triu_indices(len(cluster_group_indices), k=1)
-            triu_dists = sub_dist_matrix[triu_mask]
-            features[cluster_group_indices, 2] = np.mean(triu_dists)
-            features[cluster_group_indices, 3] = np.std(triu_dists)
-        else:
-            features[cluster_group_indices, 2] = 0.0
-            features[cluster_group_indices, 3] = 0.0
-
-
-        cluster_sequences = unique_sequences[cluster_group_indices]
-        cluster_center = np.mean(cluster_sequences, axis=0)
-        for idx in cluster_group_indices:
-            features[idx, 4] = np.linalg.norm(unique_sequences[idx] - cluster_center)
+        sequences = unique_sequences[cluster_group_indices]
+        center = np.average(sequences, axis=0, weights=sizes)
+        center -= center.mean()
+        centered = sequences - sequences.mean(axis=1, keepdims=True)
+        scale = np.linalg.norm(centered, axis=1) * np.linalg.norm(center)
+        similarity = np.divide(centered @ center, scale, out=np.zeros(len(sequences)), where=scale > 0)
+        features[cluster_group_indices, 3] = 1 - np.clip(similarity, -1, 1)
 
 
         other_clusters = [cid for cid in clusters if cid != cluster_id]
@@ -399,9 +273,7 @@ def compute_cluster_features(data, clustering_result):
                     current_min = np.min(dists_to_other)
                     if current_min < min_dist:
                         min_dist = current_min
-                features[idx, 5] = min_dist if min_dist != np.inf else np.nan
-        else:
-            features[cluster_group_indices, 5] = np.nan
+                features[idx, 4] = min_dist if np.isfinite(min_dist) else -1.0
 
 
     noise_group_indices = np.where(cluster_labels == -1)[0]
@@ -415,7 +287,8 @@ def compute_cluster_features(data, clustering_result):
             current_min = np.min(dists_to_cluster)
             if current_min < min_dist:
                 min_dist = current_min
-        features[idx, 5] = min_dist if min_dist != np.inf else np.nan
+        features[idx, 4] = min_dist if np.isfinite(min_dist) else -1.0
+        features[idx, 5] = 0.0
 
 
     group_feature_mapping = {}
@@ -429,10 +302,6 @@ def map_features_to_relays(data, clustering_result, group_feature_mapping, all_r
 
 
     relay_group_mapping = data['relay_group_mapping']
-    cluster_stats = clustering_result['cluster_stats']
-    group_ids = data['group_ids']
-    group_id_to_idx = data['group_id_to_idx']
-    cluster_labels = clustering_result['labels']
 
 
     relay_features = {
@@ -448,21 +317,6 @@ def map_features_to_relays(data, clustering_result, group_feature_mapping, all_r
 
 
         for (gid, block_idx) in relay_group_mapping[relay_id]:
-
-            group_idx = group_id_to_idx[gid]
-            cluster_label = cluster_labels[group_idx]
-
-
-            if cluster_label == -1:
-                relay_features[relay_id]["time_feature"][block_idx] = [-1.0]*6
-                continue
-
-
-            if cluster_stats[cluster_label]['sample_count'] <= 1:
-                relay_features[relay_id]["time_feature"][block_idx] = [-1.0]*6
-                continue
-
-
             relay_features[relay_id]["time_feature"][block_idx] = group_feature_mapping[gid]
 
     return relay_features
@@ -479,9 +333,9 @@ def main(input_time_seq_file, group_info_path, distance_path, output_feature_fil
     print(f"Loaded {precomputed_data['n_groups']:,} unique groups\n")
 
 
-    eps = 0.1
-    min_samples = 3
-    xi = 0.5
+    eps = 0.5
+    min_samples = 5
+    xi = 0.1
     n_jobs = -1
 
     clustering_result = cluster_unique_sequences(

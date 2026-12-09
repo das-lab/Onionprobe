@@ -1,3 +1,6 @@
+from copy import deepcopy
+from pathlib import Path
+from detector import CombinedDataset, Generator
 import os
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -52,309 +55,6 @@ if torch.cuda.is_available():
     torch.cuda.manual_seed(SEED)
 
 print(f"Using device: {DEVICE}")
-
-
-class PositionWiseFeatureProcessor:
-
-    def __init__(self):
-        self.norm_params = {
-            'set_feature': None,
-            'time_feature': None,
-            'bandwidth_feature': None
-        }
-        self.bandwidth_subgroups = [
-            (0, 1, 2), (3, 4, 5), (6, 7, 8),
-            (9, 10, 11), (12, 13, 14), (15, 16, 17)
-        ]
-
-    def fit(self, features, feature_type):
-        if feature_type == 'set_feature':
-            n_samples, n_dims = features.shape
-            self.norm_params[feature_type] = []
-            for i in range(n_dims):
-                data = features[:, i]
-                p1 = np.percentile(data, 1)
-                p99 = np.percentile(data, 99)
-                filtered_data = data[(data >= p1) & (data <= p99)]
-                min_val = np.min(filtered_data)
-                max_val = np.max(filtered_data)
-                if min_val == max_val:
-                    max_val = min_val + 1e-8
-                self.norm_params[feature_type].append((min_val, max_val))
-
-        elif feature_type == 'time_feature':
-            n_samples, n_rows, n_cols = features.shape
-            flattened = features.reshape(n_samples, -1)
-            self.norm_params[feature_type] = []
-            for i in range(flattened.shape[1]):
-                data = flattened[:, i]
-                valid_mask = (data != -2.0)
-                valid_data = data[valid_mask]
-                if len(valid_data) == 0:
-                    self.norm_params[feature_type].append((-1.0, 1.0))
-                    continue
-                p1 = np.percentile(valid_data, 1)
-                p99 = np.percentile(valid_data, 99)
-                filtered_data = valid_data[(valid_data >= p1) & (valid_data <= p99)]
-                min_val = np.min(filtered_data)
-                max_val = np.max(filtered_data)
-                if min_val == max_val:
-                    max_val = min_val + 1e-8
-                self.norm_params[feature_type].append((min_val, max_val))
-
-        elif feature_type == 'bandwidth_feature':
-            n_samples, n_time_steps, n_dims = features.shape
-            flattened = features.reshape(-1, n_dims)
-            group_mask = np.ones((flattened.shape[0], 6), dtype=bool)
-            for subgroup_idx, (i, j, k) in enumerate(self.bandwidth_subgroups):
-                subgroup_zero = (flattened[:, i] == 0) & (flattened[:, j] == 0) & (flattened[:, k] == 0)
-                group_mask[:, subgroup_idx] = ~subgroup_zero
-            self.norm_params[feature_type] = []
-            for pos in range(n_dims):
-                subgroup_idx = next(sg_idx for sg_idx, sg in enumerate(self.bandwidth_subgroups) if pos in sg)
-                valid_mask = group_mask[:, subgroup_idx]
-                valid_data = flattened[valid_mask, pos]
-                if len(valid_data) == 0:
-                    self.norm_params[feature_type].append((-1.0, 1.0))
-                    continue
-                p1 = np.percentile(valid_data, 1)
-                p99 = np.percentile(valid_data, 99)
-                filtered_data = valid_data[(valid_data >= p1) & (valid_data <= p99)]
-                min_val = np.min(filtered_data)
-                max_val = np.max(filtered_data)
-                if min_val == max_val:
-                    max_val = min_val + 1e-8
-                self.norm_params[feature_type].append((min_val, max_val))
-
-    def transform(self, features, feature_type):
-        if feature_type == 'set_feature':
-            n_samples, n_dims = features.shape
-            transformed = np.zeros_like(features, dtype=np.float32)
-            for i in range(n_dims):
-                min_val, max_val = self.norm_params[feature_type][i]
-                transformed[:, i] = -1 + 2 * (features[:, i] - min_val) / (max_val - min_val)
-                transformed[:, i] = np.clip(transformed[:, i], -0.999999, 0.999999)
-            return transformed
-
-        elif feature_type == 'time_feature':
-            n_samples, n_rows, n_cols = features.shape
-            flattened = features.reshape(n_samples, -1)
-            transformed_flat = np.zeros_like(flattened, dtype=np.float32)
-            for i in range(flattened.shape[1]):
-                min_val, max_val = self.norm_params[feature_type][i]
-                data = flattened[:, i]
-                transformed_flat[:, i] = np.where(data == -2.0, -1.0, data)
-                mask = data != -2.0
-                if np.any(mask):
-                    normalized = -1 + 2 * (data[mask] - min_val) / (max_val - min_val)
-                    normalized = np.clip(normalized, -0.999999, 0.999999)
-                    transformed_flat[mask, i] = normalized
-            return transformed_flat.reshape(n_samples, n_rows, n_cols)
-
-        elif feature_type == 'bandwidth_feature':
-            n_samples, n_time_steps, n_dims = features.shape
-            transformed = np.zeros_like(features, dtype=np.float32)
-            flattened = features.reshape(-1, n_dims)
-            group_mask = np.ones((flattened.shape[0], 6), dtype=bool)
-            for subgroup_idx, (i, j, k) in enumerate(self.bandwidth_subgroups):
-                subgroup_zero = (flattened[:, i] == 0) & (flattened[:, j] == 0) & (flattened[:, k] == 0)
-                group_mask[:, subgroup_idx] = ~subgroup_zero
-            for pos in range(n_dims):
-                subgroup_idx = next(sg_idx for sg_idx, sg in enumerate(self.bandwidth_subgroups) if pos in sg)
-                valid_mask = group_mask[:, subgroup_idx].reshape(-1)
-                data = flattened[:, pos]
-                transformed_data = np.full_like(data, -1.0, dtype=np.float32)
-                if np.any(valid_mask):
-                    min_val, max_val = self.norm_params[feature_type][pos]
-                    valid_data = data[valid_mask]
-                    normalized = -1 + 2 * (valid_data - min_val) / (max_val - min_val)
-                    normalized = np.clip(normalized, -0.999999, 0.999999)
-                    transformed_data[valid_mask] = normalized
-                transformed.reshape(-1, n_dims)[:, pos] = transformed_data
-            return transformed
-
-class CombinedDataset(Dataset):
-
-    def __init__(self, data_dir, train_split=0.8, use_cache=True, force_reload=False):
-        print("Loading combined dataset...")
-        self.data_dir = data_dir
-        self.train_split = train_split
-        self.use_cache = use_cache
-        self.force_reload = force_reload
-        self.cache_file = ""
-        os.makedirs("", exist_ok=True)
-
-
-        if self.force_reload or not (self.use_cache and self._is_valid_cache()):
-            self.normal_samples = self._load_labeled_samples(0)
-            self.malicious_samples = self._load_labeled_samples(1)
-            self._fit_processor()
-            self.processed_normal = self._preprocess_samples(self.normal_samples)
-            self.processed_malicious = self._preprocess_samples(self.malicious_samples)
-            if self.use_cache:
-                self._save_cache()
-        else:
-            self._load_cache()
-
-
-        self.train_normal, self.test_normal = self._split_dataset(self.processed_normal)
-        self.train_malicious, self.test_malicious = self._split_dataset(self.processed_malicious)
-
-
-        self.train_data = [{'features': x, 'label': 0} for x in self.train_normal] + \
-                         [{'features': x, 'label': 1} for x in self.train_malicious]
-        self.test_data = [{'features': x, 'label': 0} for x in self.test_normal] + \
-                        [{'features': x, 'label': 1} for x in self.test_malicious]
-
-        print(f"Train set: {len(self.train_normal)} normal, {len(self.train_malicious)} malicious")
-        print(f"Test set: {len(self.test_normal)} normal, {len(self.test_malicious)} malicious")
-        print(f"Total train samples: {len(self.train_data)}, Total test samples: {len(self.test_data)}")
-
-    def _is_valid_cache(self):
-        if not os.path.exists(self.cache_file):
-            return False
-        try:
-            with np.load(self.cache_file) as data:
-                required_keys = ['normal_set', 'normal_time', 'normal_bandwidth',
-                                'malicious_set', 'malicious_time', 'malicious_bandwidth',
-                                'norm_params_set', 'norm_params_time', 'norm_params_bandwidth']
-                return all(key in data for key in required_keys)
-        except:
-            return False
-
-    def _load_labeled_samples(self, label):
-        samples = []
-        data_files = [f for f in os.listdir(self.data_dir) if f.endswith('.json')]
-        for f in tqdm(data_files, desc=f"Loading samples with label {label}"):
-            try:
-                with open(os.path.join(self.data_dir, f), 'r', encoding='utf-8') as file:
-                    content = json.load(file)
-                if isinstance(content, list):
-                    for item in content:
-                        if item.get('label') == label:
-                            samples.append({
-                                'set_feature': np.array(item.get('set_feature', []), dtype=np.float32),
-                                'time_feature': np.array(item.get('time_feature', []), dtype=np.float32),
-                                'bandwidth_feature': np.array(item.get('bandwidth_feature', []), dtype=np.float32)
-                            })
-                else:
-                    if content.get('label') == label:
-                        samples.append({
-                            'set_feature': np.array(content.get('set_feature', []), dtype=np.float32),
-                            'time_feature': np.array(content.get('time_feature', []), dtype=np.float32),
-                            'bandwidth_feature': np.array(content.get('bandwidth_feature', []), dtype=np.float32)
-                        })
-            except Exception as e:
-                print(f"Failed to load file {f}: {str(e)}")
-        return samples
-
-    def _fit_processor(self):
-        self.processor = PositionWiseFeatureProcessor()
-        all_set = np.array([x['set_feature'] for x in self.normal_samples + self.malicious_samples])
-        all_time = np.array([x['time_feature'] for x in self.normal_samples + self.malicious_samples])
-        all_bandwidth = np.array([x['bandwidth_feature'] for x in self.normal_samples + self.malicious_samples])
-        self.processor.fit(all_set, 'set_feature')
-        self.processor.fit(all_time, 'time_feature')
-        self.processor.fit(all_bandwidth, 'bandwidth_feature')
-
-    def _preprocess_samples(self, samples):
-        processed = []
-        for item in samples:
-            set_feat = self.processor.transform(np.array([item['set_feature']]), 'set_feature')[0]
-            time_feat = self.processor.transform(np.array([item['time_feature']]), 'time_feature')[0]
-            bandwidth_feat = self.processor.transform(np.array([item['bandwidth_feature']]), 'bandwidth_feature')[0]
-            processed.append({
-                'set_feature': set_feat,
-                'time_feature': time_feat,
-                'bandwidth_feature': bandwidth_feat
-            })
-        return processed
-
-    def _split_dataset(self, dataset):
-        n_samples = len(dataset)
-        n_train = int(n_samples * self.train_split)
-        return random_split(
-            dataset, [n_train, n_samples - n_train],
-            generator=torch.Generator().manual_seed(42)
-        )
-
-    def _save_cache(self):
-        normal_set = np.array([x['set_feature'] for x in self.processed_normal])
-        normal_time = np.array([x['time_feature'] for x in self.processed_normal])
-        normal_bandwidth = np.array([x['bandwidth_feature'] for x in self.processed_normal])
-        malicious_set = np.array([x['set_feature'] for x in self.processed_malicious])
-        malicious_time = np.array([x['time_feature'] for x in self.processed_malicious])
-        malicious_bandwidth = np.array([x['bandwidth_feature'] for x in self.processed_malicious])
-        np.savez(self.cache_file,
-                 normal_set=normal_set, normal_time=normal_time, normal_bandwidth=normal_bandwidth,
-                 malicious_set=malicious_set, malicious_time=malicious_time, malicious_bandwidth=malicious_bandwidth,
-                 norm_params_set=self.processor.norm_params['set_feature'],
-                 norm_params_time=self.processor.norm_params['time_feature'],
-                 norm_params_bandwidth=self.processor.norm_params['bandwidth_feature'])
-
-    def _load_cache(self):
-        with np.load(self.cache_file) as data:
-            normal_set = data['normal_set']
-            normal_time = data['normal_time']
-            normal_bandwidth = data['normal_bandwidth']
-            self.processed_normal = [{
-                'set_feature': normal_set[i],
-                'time_feature': normal_time[i],
-                'bandwidth_feature': normal_bandwidth[i]
-            } for i in range(len(normal_set))]
-            malicious_set = data['malicious_set']
-            malicious_time = data['malicious_time']
-            malicious_bandwidth = data['malicious_bandwidth']
-            self.processed_malicious = [{
-                'set_feature': malicious_set[i],
-                'time_feature': malicious_time[i],
-                'bandwidth_feature': malicious_bandwidth[i]
-            } for i in range(len(malicious_set))]
-            self.processor = PositionWiseFeatureProcessor()
-            self.processor.norm_params['set_feature'] = data['norm_params_set']
-            self.processor.norm_params['time_feature'] = data['norm_params_time']
-            self.processor.norm_params['bandwidth_feature'] = data['norm_params_bandwidth']
-
-    def __len__(self):
-        return len(self.train_data)
-
-    def __getitem__(self, idx):
-        data = self.train_data[idx]
-        return {
-            'set_feature': torch.from_numpy(data['features']['set_feature']).float(),
-            'time_feature': torch.from_numpy(data['features']['time_feature']).float(),
-            'bandwidth_feature': torch.from_numpy(data['features']['bandwidth_feature']).float(),
-            'label': torch.tensor(data['label'], dtype=torch.float32)
-        }
-
-
-class Generator(nn.Module):
-    def __init__(self, latent_dim=128):
-        super(Generator, self).__init__()
-        self.latent_dim = latent_dim
-        self.set_head = nn.Sequential(
-            nn.Linear(latent_dim, 128), nn.ReLU(),
-            nn.Linear(128, 64), nn.ReLU(),
-            nn.Linear(64, 15), nn.Tanh()
-        )
-        self.time_head = nn.Sequential(
-            nn.Linear(latent_dim, 256), nn.ReLU(),
-            nn.Linear(256, 128), nn.ReLU(),
-            nn.Linear(128, 3*6), nn.Unflatten(1, (3, 6)), nn.Tanh()
-        )
-        self.bandwidth_head = nn.Sequential(
-            nn.Linear(latent_dim, 512), nn.ReLU(),
-            nn.Linear(512, 1024), nn.ReLU(),
-            nn.Linear(1024, 2048), nn.ReLU(),
-            nn.Linear(2048, 720*18), nn.Unflatten(1, (720, 18)), nn.Tanh()
-        )
-
-    def forward(self, z):
-        return {
-            'set_feature': self.set_head(z),
-            'time_feature': self.time_head(z),
-            'bandwidth_feature': self.bandwidth_head(z)
-        }
 
 
 class MLP(nn.Module):
@@ -566,7 +266,8 @@ def flatten_multimodal_features(samples):
         X.append(combined)
     return np.array(X, dtype=np.float32)
 
-def generate_adversarial_data(n_gen_normal, n_gen_malicious, normal_gen_path, malicious_gen_path, device, batch_size=512):
+def generate_adversarial_data(n_gen_normal, n_gen_malicious, normal_gen_path, malicious_gen_path,
+                              device, dataset, batch_size=512):
 
     print(f"Loading generators from:\n {normal_gen_path}\n {malicious_gen_path}")
 
@@ -575,19 +276,19 @@ def generate_adversarial_data(n_gen_normal, n_gen_malicious, normal_gen_path, ma
     malicious_gen = Generator(latent_dim).to(device)
 
     if os.path.exists(normal_gen_path):
-        normal_gen.load_state_dict(torch.load(normal_gen_path, map_location=device))
+        normal_gen.load_state_dict(torch.load(normal_gen_path, map_location=device, weights_only=True))
     else:
         print(f"Warning: Normal generator not found at {normal_gen_path}")
         return None, None
 
     if os.path.exists(malicious_gen_path):
-        malicious_gen.load_state_dict(torch.load(malicious_gen_path, map_location=device))
+        malicious_gen.load_state_dict(torch.load(malicious_gen_path, map_location=device, weights_only=True))
     else:
         print(f"Warning: Malicious generator not found at {malicious_gen_path}")
         return None, None
 
-    normal_gen.eval()
-    malicious_gen.eval()
+    normal_gen = dataset.prepare_generator(normal_gen, 0, device).eval()
+    malicious_gen = dataset.prepare_generator(malicious_gen, 1, device).eval()
 
     print(f"Generating {n_gen_normal} normal samples and {n_gen_malicious} malicious samples...")
 
@@ -672,13 +373,13 @@ def check_if_trained(model_name, condition, report_file):
 
 def append_results_to_csv(metrics, csv_file):
     file_exists = os.path.exists(csv_file)
-    keys = ['Model', 'Condition', 'Accuracy', 'Precision', 'Recall', 'F1-Score', 'AUC']
+    keys = ['Model', 'Condition', 'Accuracy', 'Precision', 'Recall', 'F1-Score', 'AUC', 'Threshold']
 
     with open(csv_file, 'a', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=keys)
         if not file_exists:
             writer.writeheader()
-        writer.writerow({k: metrics.get(k, 0) for k in keys})
+        writer.writerow({k: metrics.get(k, "") for k in keys})
 
 def train_evaluate_ml_model(model_name, model_class, train_X, train_y, test_X, test_y, results_dict, condition, report_file=None):
     if model_class is None:
@@ -692,6 +393,9 @@ def train_evaluate_ml_model(model_name, model_class, train_X, train_y, test_X, t
     print(f"Training {model_name} ({condition})...")
     start_time = time.time()
     model = model_class()
+    if model is None:
+        print(f"Skipping {model_name} because its library is unavailable.")
+        return None
     model.fit(train_X, train_y)
     train_time = time.time() - start_time
 
@@ -723,163 +427,113 @@ def train_evaluate_ml_model(model_name, model_class, train_X, train_y, test_X, t
     results_dict[model_name] = metrics
     return model
 
-def train_dl_model(model, train_loader, test_X, test_y, epochs, patience, model_name, condition, report_file=None, accum_steps=1):
-    if report_file and check_if_trained(model_name, condition, report_file):
-        print(f"Skipping {model_name} ({condition}) - Already trained (found in report).")
-        return model
+def predict_probabilities(model, features):
+    model.eval()
+    loader = DataLoader(TensorDataset(torch.as_tensor(features, dtype=torch.float32)), batch_size=512)
+    with torch.no_grad():
+        return np.concatenate([
+            model(batch.to(DEVICE)).cpu().numpy().reshape(-1)
+            for (batch,) in loader
+        ])
 
+
+def train_dl_model(model, train_loader, validation_X, validation_y, epochs, patience,
+                   model_name, condition, report_file=None, accum_steps=1):
     model.to(DEVICE)
     criterion = nn.BCELoss()
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-5)
-
-    best_loss = float('inf')
-    early_stop_count = 0
+    best_loss = float("inf")
     best_state = None
-
-    test_X_tensor = torch.tensor(test_X, dtype=torch.float32).to(DEVICE)
-
+    stalled = 0
     for epoch in range(epochs):
         model.train()
-        total_loss = 0.0
         optimizer.zero_grad()
-
-        for i, (X_batch, y_batch) in enumerate(train_loader):
-            X_batch, y_batch = X_batch.to(DEVICE), y_batch.to(DEVICE)
-            y_pred = model(X_batch).squeeze()
-            loss = criterion(y_pred, y_batch.float())
-
-
-            loss = loss / accum_steps
+        for step, (features, labels) in enumerate(train_loader, start=1):
+            predictions = model(features.to(DEVICE)).reshape(-1)
+            group_start = ((step - 1) // accum_steps) * accum_steps
+            group_size = min(accum_steps, len(train_loader) - group_start)
+            loss = criterion(predictions, labels.to(DEVICE).float()) / group_size
             loss.backward()
-
-            if (i + 1) % accum_steps == 0 or (i + 1) == len(train_loader):
+            if step % accum_steps == 0 or step == len(train_loader):
                 optimizer.step()
                 optimizer.zero_grad()
 
-            total_loss += loss.item() * accum_steps * X_batch.size(0)
-
-        avg_loss = total_loss / len(train_loader.dataset)
-
-
-        if (epoch + 1) % 10 == 0:
-            model.eval()
-            with torch.no_grad():
-
-                test_preds = []
-
-                eval_batch_size = 512
-                test_loader = DataLoader(TensorDataset(test_X_tensor, torch.tensor(test_y, dtype=torch.float32).to(DEVICE)), batch_size=eval_batch_size, shuffle=False)
-
-                for X_b, _ in test_loader:
-                    y_b = model(X_b).cpu().numpy().reshape(-1)
-                    test_preds.append(y_b)
-
-                y_pred_proba = np.concatenate(test_preds)
-                y_pred_cls = (y_pred_proba > 0.5).astype(int)
-                report = classification_report(test_y, y_pred_cls, digits=4)
-                print(f"\n[{model_name} - {condition}] Epoch {epoch+1} Report:")
-                print(report)
-
-                if report_file:
-                    with open(report_file, "a") as f:
-                        f.write(f"\n[{model_name} - {condition}] Epoch {epoch+1} Report:\n")
-                        f.write(report)
-                        f.write("\n" + "="*50 + "\n")
-
-            model.train()
-            torch.cuda.empty_cache()
-
-        if avg_loss < best_loss:
-            best_loss = avg_loss
-            early_stop_count = 0
-            best_state = model.state_dict().copy()
+        scores = predict_probabilities(model, validation_X)
+        validation_loss = criterion(
+            torch.as_tensor(scores, dtype=torch.float32),
+            torch.as_tensor(validation_y, dtype=torch.float32)
+        ).item()
+        if validation_loss < best_loss:
+            best_loss = validation_loss
+            best_state = deepcopy(model.state_dict())
+            stalled = 0
         else:
-            early_stop_count += 1
-            if early_stop_count >= patience:
+            stalled += 1
+            if stalled >= patience:
                 break
 
-    if best_state:
+    if best_state is not None:
         model.load_state_dict(best_state)
-
     if report_file:
-        with open(report_file, "a") as f:
-            f.write(f"\n[{model_name} - {condition}] Training Finished\n")
-            f.write("="*50 + "\n")
-
+        with open(report_file, "a", encoding="utf-8") as stream:
+            stream.write(f"[{model_name} - {condition}] Training Finished (validation BCE: {best_loss:.6f})\n")
     return model
 
-def evaluate_dl_model(model, test_X, test_y, thresholds):
-    model.eval()
-    torch.cuda.empty_cache()
 
-
-    batch_size = 1024
-    test_X_tensor = torch.tensor(test_X, dtype=torch.float32)
-    dataset = TensorDataset(test_X_tensor)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
-
-    probs_list = []
-    with torch.no_grad():
-        for batch in loader:
-            X_batch = batch[0].to(DEVICE)
-            outputs = model(X_batch)
-            probs_list.append(outputs.cpu().numpy())
-
-    y_pred_proba = np.concatenate(probs_list).squeeze()
-
-
-    del test_X_tensor, dataset, loader
-    torch.cuda.empty_cache()
-
-
-    best_metrics = None
-    for thres in thresholds:
-        y_pred = (y_pred_proba > thres).astype(int)
-        recall = recall_score(test_y, y_pred, zero_division=0)
-        if recall >= TARGET_RECALL:
-            best_metrics = {
-                "Accuracy": accuracy_score(test_y, y_pred),
-                "Precision": precision_score(test_y, y_pred, zero_division=0),
-                "Recall": recall,
-                "F1-Score": f1_score(test_y, y_pred, zero_division=0),
-                "AUC": roc_auc_score(test_y, y_pred_proba)
-            }
-            break
-
-    if best_metrics is None:
-
-        y_pred = (y_pred_proba > 0.5).astype(int)
-        best_metrics = {
-            "Accuracy": accuracy_score(test_y, y_pred),
-            "Precision": precision_score(test_y, y_pred, zero_division=0),
-            "Recall": recall_score(test_y, y_pred, zero_division=0),
-            "F1-Score": f1_score(test_y, y_pred, zero_division=0),
-            "AUC": roc_auc_score(test_y, y_pred_proba)
-        }
-    return best_metrics
+def evaluate_dl_model(model, validation_X, validation_y, test_X, test_y, thresholds):
+    validation_scores = predict_probabilities(model, validation_X)
+    threshold = next(
+        (value for value in thresholds
+         if recall_score(validation_y, validation_scores >= value, zero_division=0) >= TARGET_RECALL),
+        0.5
+    )
+    scores = predict_probabilities(model, test_X)
+    predictions = scores >= threshold
+    return {
+        "Accuracy": accuracy_score(test_y, predictions),
+        "Precision": precision_score(test_y, predictions, zero_division=0),
+        "Recall": recall_score(test_y, predictions, zero_division=0),
+        "F1-Score": f1_score(test_y, predictions, zero_division=0),
+        "AUC": roc_auc_score(test_y, scores),
+        "Threshold": threshold
+    }
 
 
 def main():
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    os.makedirs("", exist_ok=True)
+    import argparse
 
-    report_file = ""
+    parser = argparse.ArgumentParser(description="Evaluate OnionProbe baselines")
+    parser.add_argument("--data_dir", required=True)
+    parser.add_argument("--split_manifest", help="CSV with ip_port and split columns")
+    parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--normal_gen", required=True)
+    parser.add_argument("--malicious_gen", required=True)
+    args = parser.parse_args()
+    for path in (args.normal_gen, args.malicious_gen):
+        if not Path(path).is_file():
+            parser.error(f"Generator checkpoint does not exist: {path}")
+    output = Path(args.output_dir) / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    output.mkdir(parents=True, exist_ok=False)
+    report_file = output / "baseline_report.txt"
     print(f"Detailed classification reports will be saved to: {report_file}")
 
 
-    dataset = CombinedDataset(data_dir=DATA_DIR, train_split=0.8, use_cache=True)
+    dataset = CombinedDataset(args.data_dir, args.split_manifest)
 
 
     print("Flattening real data...")
     train_X_real = flatten_multimodal_features(dataset.train_normal + dataset.train_malicious)
     train_y_real = np.array([0]*len(dataset.train_normal) + [1]*len(dataset.train_malicious))
 
+    validation_X = flatten_multimodal_features(dataset.validation_normal + dataset.validation_malicious)
+    validation_y = np.array([0] * len(dataset.validation_normal) + [1] * len(dataset.validation_malicious))
     test_X = flatten_multimodal_features(dataset.test_normal + dataset.test_malicious)
     test_y = np.array([0]*len(dataset.test_normal) + [1]*len(dataset.test_malicious))
 
 
     scaler = StandardScaler()
     train_X_real_scaled = scaler.fit_transform(train_X_real)
+    validation_X_scaled = scaler.transform(validation_X)
     test_X_scaled = scaler.transform(test_X)
     input_dim = train_X_real_scaled.shape[1]
 
@@ -902,7 +556,7 @@ def main():
     }
 
 
-    output_file = ""
+    output_file = output / "baseline_metrics.csv"
 
     for name, model_cls in ml_models.items():
         if model_cls is None: continue
@@ -948,8 +602,8 @@ def main():
 
         train_loader_current = DataLoader(train_dataset_smote, batch_size=current_batch_size, shuffle=True)
 
-        model = train_dl_model(model, train_loader_current, test_X_scaled, test_y, EPOCHS, PATIENCE, name, "SMOTE", report_file=report_file, accum_steps=8 if name in ["FT-Transformer", "TabNet", "1D-CNN"] else 1)
-        metrics = evaluate_dl_model(model, test_X_scaled, test_y, THRESHOLD_CANDIDATES)
+        model = train_dl_model(model, train_loader_current, validation_X_scaled, validation_y, EPOCHS, PATIENCE, name, "SMOTE", report_file=report_file, accum_steps=8 if name in ["FT-Transformer", "TabNet", "1D-CNN"] else 1)
+        metrics = evaluate_dl_model(model, validation_X_scaled, validation_y, test_X_scaled, test_y, THRESHOLD_CANDIDATES)
         print(f"  {name}: Acc={metrics['Accuracy']:.4f}, Recall={metrics['Recall']:.4f}, AUC={metrics['AUC']:.4f}")
         metrics['Model'] = name
         metrics['Condition'] = 'SMOTE'
@@ -964,8 +618,8 @@ def main():
     print("\n>>> Starting Condition B: Adversarial Augmentation")
 
 
-    normal_gen_path = ""
-    malicious_gen_path = ""
+    normal_gen_path = args.normal_gen
+    malicious_gen_path = args.malicious_gen
 
 
     n_normal_original = len(dataset.train_normal)
@@ -981,7 +635,9 @@ def main():
     print(f"  Normal: {n_real_normal_use} Real (90%) + {n_gen_normal} Gen (10%) = {n_normal_original} Total")
     print(f"  Malicious: {n_malicious_original} Real (100%) + {n_gen_malicious} Gen = {n_target_malicious} Total")
 
-    gen_samples, gen_labels = generate_adversarial_data(n_gen_normal, n_gen_malicious, normal_gen_path, malicious_gen_path, DEVICE)
+    gen_samples, gen_labels = generate_adversarial_data(
+        n_gen_normal, n_gen_malicious, normal_gen_path, malicious_gen_path, DEVICE, dataset
+    )
 
     if gen_samples is not None:
         print("Flattening generated data...")
@@ -1011,6 +667,7 @@ def main():
 
         scaler_adv = StandardScaler()
         train_X_adv_scaled = scaler_adv.fit_transform(train_X_combined)
+        validation_X_adv_scaled = scaler_adv.transform(validation_X)
         test_X_adv_scaled = scaler_adv.transform(test_X)
 
         print(f"Adversarial Training Set Size: {train_X_adv_scaled.shape}")
@@ -1050,8 +707,8 @@ def main():
                 current_batch_size = 8
             train_loader_current = DataLoader(train_dataset_adv, batch_size=current_batch_size, shuffle=True)
 
-            model = train_dl_model(model, train_loader_current, test_X_adv_scaled, test_y, EPOCHS, PATIENCE, name, "Adversarial", report_file=report_file, accum_steps=8 if name in ["FT-Transformer", "TabNet", "1D-CNN"] else 1)
-            metrics = evaluate_dl_model(model, test_X_adv_scaled, test_y, THRESHOLD_CANDIDATES)
+            model = train_dl_model(model, train_loader_current, validation_X_adv_scaled, validation_y, EPOCHS, PATIENCE, name, "Adversarial", report_file=report_file, accum_steps=8 if name in ["FT-Transformer", "TabNet", "1D-CNN"] else 1)
+            metrics = evaluate_dl_model(model, validation_X_adv_scaled, validation_y, test_X_adv_scaled, test_y, THRESHOLD_CANDIDATES)
             print(f"  {name}: Acc={metrics['Accuracy']:.4f}, Recall={metrics['Recall']:.4f}, AUC={metrics['AUC']:.4f}")
             metrics['Model'] = name
             metrics['Condition'] = 'Adversarial'
